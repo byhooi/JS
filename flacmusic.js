@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         无损音乐下载 - 去除口令验证
 // @namespace    http://github.com/byhooi
-// @version      1.9.4
+// @version      1.9.5
 // @description  绕过 flac.music.hi.cn 的下载口令弹窗，自动选普通音质 mp3（优先 mp3，避开 AAC 与无损），跳过下载确认框并按歌曲名称重命名文件
 // @match        *://flac.music.hi.cn/*
 // @run-at       document-start
@@ -17,7 +17,7 @@
     'use strict';
 
     var TAG = '[flacmusic]';
-    var VER = '1.9.4';
+    var VER = '1.9.5';
     var EXPIRE = 365 * 24 * 60 * 60 * 1000;
 
     function log() {
@@ -461,13 +461,43 @@
             .slice(0, 120);                                     // 留出扩展名与路径余量
     }
 
+    /* 取歌名。v1.9.5：站点改版后 `.download-detail .truncate` 可能不在了，
+     * 只认一个选择器会拿到空串 → buildName 返回 '' → 调用方退到裸点原生 <a>
+     * → 浏览器按服务端 Content-Disposition 存成 UUID.mp3（用户看到的就是
+     * 「要对 12014374-d031-....mp3 执行什么操作」）。
+     * 现在按三层兜底：弹窗里的名称 → 弹窗里任意含「名称：」的节点 → 页面 h2。 */
     function pickTitle(modal) {
-        var el = modal.querySelector('.download-detail .truncate') ||
-                 modal.querySelector('.download-detail span') ||
-                 modal.querySelector('.truncate');
-        var t = el ? (el.textContent || '') : '';
-        // 去掉「名称：」「名称:」前缀；用 replace 而不是 split，避免名称本身含冒号
-        return cleanName(t.replace(/^\s*名\s*称\s*[:：]\s*/, ''));
+        // ① 原来的两个选择器
+        var sels = ['.download-detail .truncate', '.download-detail span', '.truncate'];
+        for (var i = 0; i < sels.length; i++) {
+            var el = modal.querySelector(sels[i]);
+            if (!el) continue;
+            var raw = String(el.textContent || '');
+            if (/^\s*格\s*式/.test(raw)) continue;      // 别把「格式：MP3 - 128k」当名字
+            var t = cleanName(raw.replace(/^\s*名\s*称\s*[:：]\s*/, ''));
+            if (t) return t;
+        }
+
+        // ② 结构变了：扫弹窗里所有节点，找带「名称：」字样的那个
+        var nodes = modal.querySelectorAll('span, div, p, h1, h2, h3, h4');
+        for (var j = 0; j < nodes.length; j++) {
+            var txt = String(nodes[j].textContent || '');
+            if (!/名\s*称\s*[:：]/.test(txt)) continue;
+            if (txt.length > 200) continue;             // 太长的多半是整块容器
+            var n = cleanName(txt.replace(/^[\s\S]*?名\s*称\s*[:：]\s*/, ''));
+            if (n) return n;
+        }
+
+        // ③ 弹窗里确实没有 → 退到页面上的歌曲标题
+        var pageSels = ['.vodInfo .vodh h2', '.vodInfo h2', 'h2'];
+        for (var k = 0; k < pageSels.length; k++) {
+            var h = document.querySelector(pageSels[k]);
+            if (!h) continue;
+            var ht = cleanName(String(h.textContent || ''));
+            if (ht) return ht;
+        }
+
+        return '';
     }
 
     function pickExt(modal, url) {
@@ -484,9 +514,12 @@
         return 'mp3';
     }
 
+    /* v1.9.5：不再返回空串。空串会让 autoDownload 退到「裸点原生 <a>」，
+     * 那条路只能拿到服务端 Content-Disposition 的 UUID 文件名，等于把
+     * 重命名功能整个丢掉。宁可给个兜底名，也要走改名通道。 */
     function buildName(title, ext) {
-        if (!title) return '';
-        return title + '.' + (ext || 'mp3');
+        var base = title || ('music-' + Date.now());
+        return base + '.' + (ext || 'mp3');
     }
 
     /* ------------------------------------------------------------------
@@ -931,6 +964,8 @@
                 title: t ? txtOf(t) : '(none)',
                 visible: isVisible(m),
                 rects: m.getClientRects ? m.getClientRects().length : -1,
+                // v1.9.5：站点改版后如果这里变成空串，说明取名字的选择器失效了
+                songName: pickTitle(m),
                 link: (function () {
                     var a = m.querySelector('.download-actions a[href]');
                     return a ? a.href : null;
