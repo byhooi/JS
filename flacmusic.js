@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         无损音乐下载 - 去除口令验证
 // @namespace    http://github.com/byhooi
-// @version      1.9.6
+// @version      1.9.7
 // @description  绕过 flac.music.hi.cn 的下载口令弹窗，自动选普通音质 mp3（优先 mp3，避开 AAC 与无损），跳过下载确认框并按歌曲名称重命名文件
 // @match        *://flac.music.hi.cn/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @grant        GM_xmlhttpRequest
 // @connect      kuwo.cn
 // @connect      *.kuwo.cn
+// @connect      *
 // @downloadURL  https://raw.githubusercontent.com/byhooi/JS/master/flacmusic.js
 // @updateURL    https://raw.githubusercontent.com/byhooi/JS/master/flacmusic.js
 // ==/UserScript==
@@ -18,7 +19,7 @@
     'use strict';
 
     var TAG = '[flacmusic]';
-    var VER = '1.9.6';
+    var VER = '1.9.7';
     var EXPIRE = 365 * 24 * 60 * 60 * 1000;
 
     function log() {
@@ -434,6 +435,7 @@
             // 先记账再点：即使 click() 抛错也不能再进第二次
             st.doneSig = sig;
             st.doneAt = Date.now();
+            st.dlSeqBefore = dlSeq;
             qualityHits.push(st.doneAt);
 
             var label = (best.textContent || '').replace(/\s+/g, ' ').trim();
@@ -479,18 +481,29 @@
             if (t) return t;
         }
 
-        // ② 结构变了：扫弹窗里所有节点，找带「名称：」字样的那个
+        // ② 结构变了：扫弹窗里最内层含「名称：」字样的节点，避免命中外层 div 把「格式：...」一并吞进歌名
         var nodes = modal.querySelectorAll('span, div, p, h1, h2, h3, h4');
         for (var j = 0; j < nodes.length; j++) {
-            var txt = String(nodes[j].textContent || '');
+            var el2 = nodes[j];
+            var txt = String(el2.textContent || '');
             if (!/名\s*称\s*[:：]/.test(txt)) continue;
             if (txt.length > 200) continue;             // 太长的多半是整块容器
-            var n = cleanName(txt.replace(/^[\s\S]*?名\s*称\s*[:：]\s*/, ''));
+            var hasChildMatch = false;
+            var children = el2.querySelectorAll('span, div, p, h1, h2, h3, h4');
+            for (var c = 0; c < children.length; c++) {
+                if (/名\s*称\s*[:：]/.test(children[c].textContent || '')) {
+                    hasChildMatch = true;
+                    break;
+                }
+            }
+            if (hasChildMatch) continue;
+            var cut = txt.replace(/^[\s\S]*?名\s*称\s*[:：]\s*/, '').split(/[\r\n]+|格\s*式\s*[:：]|大\s*小\s*[:：]|点\s*击\s*下\s*载/)[0];
+            var n = cleanName(cut);
             if (n) return n;
         }
 
-        // ③ 弹窗里确实没有 → 退到页面上的歌曲标题
-        var pageSels = ['.vodInfo .vodh h2', '.vodInfo h2', 'h2'];
+        // ③ 弹窗里确实没有 → 退到页面上的歌曲标题（不查裸 h2，避免列表页抓到板块标题）
+        var pageSels = ['.vodInfo .vodh h2', '.vodInfo h2'];
         for (var k = 0; k < pageSels.length; k++) {
             var h = document.querySelector(pageSels[k]);
             if (!h) continue;
@@ -524,37 +537,94 @@
     }
 
     /* ------------------------------------------------------------------
-     * 层 6b：按指定文件名保存
-     * 酷我直链（*.kuwo.cn / COS）不返回 Access-Control-Allow-Origin，
-     * 页面内 fetch 读不到字节，所以只能借脚本管理器的下载通道：
-     *   GM_download（流式、能定名） → fetch+blob（CORS 放行时可用）
-     *   → 原始 <a> 点击（名字退回资源 ID，但至少能下到）
+     * 层 6b：按指定文件名保存 + 右下角状态/手势保底浮层
+     * v1.9.7：
+     *   1. GM_xmlhttpRequest 下载期间在右下角显示进度，避免大文件假死；
+     *   2. 严格校验响应不能是 null / 过小 / HTML 错误页；
+     *   3. 异步回调里的 a.click() 若脱离用户手势被浏览器静默拦截，
+     *      浮层保留真实 <a download>「点此保存」按钮与「原链」按钮，
+     *      用户点击即可用真实手势落地，且不再静默吞掉失败；
+     *   4. 修通 GM_xmlhttpRequest → GM_download → fetch+blob → 原链保底。
      * ------------------------------------------------------------------ */
-    /* 下载通道三段降级（v1.9.1 调整策略）：
-     *   GM_download（流式、能定名）
-     *     → fetch+blob（CORS 放行时可用，也能定名）
-     *     → 原生 <a> 点击（只能用服务端强制文件名，即资源 ID）
-     *
-     * v1.9.0 及以前是"失败就一路往下掉"。结果用户在下载器里点了取消，
-     * 脚本把它当失败、继续降级，最后又弹出一次原始文件名的下载。
-     * 现在只在**环境不支持**时才降级：
-     *   - 用户取消 → 停手，不再重试
-     *   - GM_download 超时 → 停手
-     *   - blob 也失败 → 停手（不点原生 a，那条路的产物就是资源 ID）
-     */
-    /* 下载通道（v1.9.6：换成 GM_xmlhttpRequest 主通道）
-     *
-     * 原来 GM_download 打头，但它失败时只给一个 `not_succeeded`，拿不到
-     * HTTP 状态码，排查全靠猜。实测直链本身没问题（curl 直取 200 / 2.87MB /
-     * audio/mpeg / 不需要 Referer），所以问题出在管理器那条下载通道上。
-     *
-     * 现在主用 GM_xmlhttpRequest 取字节、再用 a[download] 落地：
-     *   - 能带 headers，不受 CORS 限制（同样受 @connect 白名单约束）
-     *   - 失败能拿到真实 status，日志可读
-     *   - 一次请求完成，不存在"取消了又重来"的二次下载
-     * 回退顺序：GM_xmlhttpRequest → fetch+blob → GM_download → 放弃
-     */
-    function downloadWithName(url, name, fallbackClick, onGiveUp) {
+    var dlPanelTimer = null;
+    var dlPanelBlobUrl = null;
+
+    function clearDlPanel() {
+        if (dlPanelTimer) { clearTimeout(dlPanelTimer); dlPanelTimer = null; }
+        var el = document.getElementById('__flac_panel');
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (dlPanelBlobUrl) {
+            var old = dlPanelBlobUrl;
+            dlPanelBlobUrl = null;
+            setTimeout(function () { try { URL.revokeObjectURL(old); } catch (e) {} }, 5000);
+        }
+    }
+
+    function updateDlPanel(opts) {
+        try {
+            var host = document.body || document.documentElement;
+            if (!host) return;
+            if (dlPanelTimer) { clearTimeout(dlPanelTimer); dlPanelTimer = null; }
+
+            var el = document.getElementById('__flac_panel');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = '__flac_panel';
+                el.style.cssText = 'position:fixed;right:12px;bottom:44px;z-index:2147483647;' +
+                    'max-width:340px;background:rgba(20,24,33,.92);color:#fff;' +
+                    'font:12px/1.5 -apple-system,"Microsoft YaHei",sans-serif;' +
+                    'padding:8px 12px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.28);' +
+                    'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+                host.appendChild(el);
+            }
+            el.textContent = '';
+
+            var msg = document.createElement('span');
+            msg.style.cssText = 'flex:1;min-width:160px;word-break:break-all;';
+            msg.textContent = opts.text || '';
+            el.appendChild(msg);
+
+            if (opts.blobUrl) {
+                var saveBtn = document.createElement('a');
+                saveBtn.href = opts.blobUrl;
+                saveBtn.download = opts.name || 'music.mp3';
+                saveBtn.textContent = '点此保存';
+                saveBtn.style.cssText = 'background:#1677ff;color:#fff;padding:3px 8px;' +
+                    'border-radius:4px;text-decoration:none;white-space:nowrap;cursor:pointer;';
+                el.appendChild(saveBtn);
+            }
+
+            if (opts.rawUrl) {
+                var rawBtn = document.createElement('a');
+                rawBtn.href = opts.rawUrl;
+                rawBtn.target = '_blank';
+                rawBtn.rel = 'noopener noreferrer';
+                rawBtn.textContent = '原链';
+                rawBtn.style.cssText = 'background:#4b5563;color:#fff;padding:3px 8px;' +
+                    'border-radius:4px;text-decoration:none;white-space:nowrap;cursor:pointer;';
+                el.appendChild(rawBtn);
+            }
+
+            var closeBtn = document.createElement('span');
+            closeBtn.textContent = '×';
+            closeBtn.title = '关闭';
+            closeBtn.style.cssText = 'cursor:pointer;padding:0 4px;font-size:15px;opacity:.75;';
+            closeBtn.addEventListener('click', clearDlPanel);
+            el.appendChild(closeBtn);
+
+            if (opts.autoHideMs) {
+                dlPanelTimer = setTimeout(clearDlPanel, opts.autoHideMs);
+            }
+        } catch (e) {}
+    }
+
+    function fmtSize(bytes) {
+        if (!bytes || bytes < 0) return '';
+        if (bytes >= 1048576) return (bytes / 1048576).toFixed(2) + ' MB';
+        return Math.round(bytes / 1024) + ' KB';
+    }
+
+    function downloadWithName(url, name, onGiveUp) {
         var stopped = false;
 
         // 下载没成（取消 / 失败 / 超时）统一回调，让调用方撤掉去重记录。
@@ -563,28 +633,61 @@
             if (stopped) return;
             stopped = true;
             log('下载未完成（' + reason + '），已撤销去重，可重新下载这首');
+            updateDlPanel({
+                text: '自动保存失败（' + reason + '）：' + name,
+                rawUrl: url,
+                autoHideMs: 20000
+            });
             try { if (typeof onGiveUp === 'function') onGiveUp(reason); } catch (e) {}
         }
 
         function saveBlob(blob, via) {
             if (stopped) return;
+            if (!blob || !blob.size || blob.size < 1024) {
+                giveUp('响应体积异常 (' + (blob ? blob.size : 0) + 'B)');
+                return;
+            }
+            if (/^(?:text\/|application\/(?:json|xml|xhtml))/i.test(blob.type || '') && blob.size < 131072) {
+                giveUp('返回非音频 (' + blob.type + ')');
+                return;
+            }
             stopped = true;
+            if (dlPanelBlobUrl) {
+                var prevUrl = dlPanelBlobUrl;
+                dlPanelBlobUrl = null;
+                setTimeout(function () { try { URL.revokeObjectURL(prevUrl); } catch (e) {} }, 5000);
+            }
             var href = URL.createObjectURL(blob);
+            dlPanelBlobUrl = href;
+
             var a = document.createElement('a');
             a.href = href;
             a.download = name;
-            a.style.display = 'none';
+            a.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
             document.body.appendChild(a);
             a.click();
             setTimeout(function () {
-                try { URL.revokeObjectURL(href); a.remove(); } catch (e) {}
-            }, 60000);
-            log('saved via ' + via + ':', name);
+                try { a.remove(); } catch (e) {}
+            }, 3000);
+
+            var sizeStr = fmtSize(blob.size);
+            log('saved via ' + via + ':', name, '(' + sizeStr + ', ' + (blob.type || 'unknown') + ')');
+            updateDlPanel({
+                text: '已触发保存：' + name + ' (' + sizeStr + ')，若未开始请→',
+                name: name,
+                blobUrl: href,
+                rawUrl: url,
+                autoHideMs: 18000
+            });
         }
 
-        function toBlob(raw) {
+        function toBlob(raw, contentType) {
+            if (raw == null) return null;
             if (raw instanceof Blob) return raw;
-            try { return new Blob([raw], { type: 'audio/mpeg' }); } catch (e) { return null; }
+            if (typeof ArrayBuffer !== 'undefined' && raw instanceof ArrayBuffer) {
+                return new Blob([raw], { type: contentType || 'audio/mpeg' });
+            }
+            return null;
         }
 
         function viaFetch() {
@@ -614,6 +717,10 @@
                         settled = true;
                         stopped = true;
                         log('saved via GM_download:', name);
+                        updateDlPanel({
+                            text: '已开始下载：' + name,
+                            autoHideMs: 5000
+                        });
                     },
                     onerror: function (err) {
                         if (settled) return;
@@ -621,6 +728,10 @@
                         var code = String((err && err.error) || '');
                         var detail = String((err && err.details) || '');
                         log('GM_download error:', code, detail);
+                        if (/not_whitelisted|not_permitted|not_supported|not_enabled/i.test(code)) {
+                            viaFetch();
+                            return;
+                        }
                         giveUp(code || detail || 'GM_download error');
                     },
                     ontimeout: function () {
@@ -638,19 +749,39 @@
         // 主通道
         if (typeof GM_xmlhttpRequest === 'function') {
             try {
+                updateDlPanel({ text: '正在下载：' + name + '...' });
                 GM_xmlhttpRequest({
                     method: 'GET',
                     url: url,
                     responseType: 'blob',
                     timeout: 180000,
+                    onprogress: function (ev) {
+                        if (stopped || !ev) return;
+                        if (ev.lengthComputable && ev.total > 0) {
+                            var pct = Math.min(99, Math.floor((ev.loaded / ev.total) * 100));
+                            updateDlPanel({ text: '正在下载：' + name + ' (' + pct + '% / ' + fmtSize(ev.total) + ')' });
+                        } else if (ev.loaded > 0) {
+                            updateDlPanel({ text: '正在下载：' + name + ' (' + fmtSize(ev.loaded) + ')' });
+                        }
+                    },
                     onload: function (res) {
                         if (stopped) return;
                         if (res.status !== 200) {
-                            giveUp('HTTP ' + res.status + (res.statusText ? ' ' + res.statusText : ''));
+                            log('GM_xmlhttpRequest non-200:', res.status, res.statusText);
+                            viaGMDownload();
                             return;
                         }
-                        var blob = toBlob(res.response);
-                        if (!blob) { giveUp('empty response'); return; }
+                        var ct = '';
+                        try {
+                            var m = /content-type\s*:\s*([^\r\n;]+)/i.exec(res.responseHeaders || '');
+                            if (m) ct = m[1].trim();
+                        } catch (e) {}
+                        var blob = toBlob(res.response, ct);
+                        if (!blob) {
+                            log('GM_xmlhttpRequest empty/invalid response');
+                            viaGMDownload();
+                            return;
+                        }
                         saveBlob(blob, 'GM_xmlhttpRequest');
                     },
                     onerror: function (res) {
@@ -688,6 +819,7 @@
      * 刷同一个直链只可能是流程异常，直接拒掉。
      * ------------------------------------------------------------------ */
     var doneHrefs = Object.create(null);
+    var dlSeq = 0;
 
     /* 熔断（v1.8.1 改成"停机"，此前只是"限流"）：
      * 老实现是 10 秒滑动窗口内 >=4 次就跳过本次，窗口一滑就自动放行。
@@ -710,13 +842,14 @@
         return false;
     }
 
-    /* 真实点击的统一入口（v1.8.1）。
+    /* 真实点击的统一入口（v1.8.1 + v1.9.7）。
      *
      * 两件事：
-     * ① 点音质按钮 = 一次明确的下载意图。会话级 doneHrefs 是为了挡"站点
-     *    重放"，不该挡住"用户想再下一次同一首"——酷我对同一首歌返回的签名
-     *    URL 在短时间内完全相同，不重置的话第二次会被当成重复直接跳过，
-     *    表现就是"下过一次之后再点就没反应了"。程序合成的 click 不会走到这里。
+     * ① 点页面上的歌曲下载按钮，或手动点音质按钮 = 一次明确的下载意图。
+     *    v1.9.3 恢复自动选音质后，用户不会手动点到 .download-options，
+     *    若只在 .download-options 内清去重，同一首歌只要下过（或落地失败）
+     *    后续就会被永久 skip duplicated 吞掉。现在排除掉关窗操作与浮层后，
+     *    真实点击页面内容或音质选项均重置会话级去重（合成点击不会走到这里）。
      * ② 熔断锁死后靠真实点击解锁，合成点击解不开。 */
     document.addEventListener('click', function (e) {
         if (!e.isTrusted) return;
@@ -731,15 +864,29 @@
         }
 
         var t = e.target;
-        if (!t || !t.closest || !t.closest('.download-options')) return;
+        if (!t || !t.closest) return;
+        if (t.closest('#__flac_panel')) return;
+        if (t.closest('.ant-modal-close')) return;
+        if (t.classList && t.classList.contains('ant-modal-wrap')) return;
+        var inModal = t.closest('.ant-modal');
+        if (inModal && !t.closest('.download-options') && !t.closest('.download-actions')) return;
 
-        // 真实点音质按钮 = 一次明确的下载意图，清空会话级去重。
-        // 不清的话：酷我对同一首歌返回相同签名 URL，第二次会被当成重复直接跳过。
         var before = 0;
         try { before = Object.keys(doneHrefs).length; } catch (err) {}
-        doneHrefs = Object.create(null);
-        if (before) log('用户手动选择音质，重置下载去重（清除 ' + before + ' 条记录）');
+        if (before) {
+            doneHrefs = Object.create(null);
+            log('检测到用户新下载意图，重置下载去重（清除 ' + before + ' 条记录）');
+        }
     }, true);
+
+    function resetCloseState(m) {
+        m.__flacLevel = 0;
+        m.__flacCloseAt = 0;
+        m.__flacTries = 0;
+        m.__flacGaveUpAt = 0;
+        m.__flacSkipLogged = false;
+        m.__flacHandledHref = '';
+    }
 
     /* 关窗：v1.6.0 只点 .ant-modal-close，日志里连续 5 次「skip duplicated」
      * 说明那一击没生效（closable={false} 时压根没有这个按钮），弹窗一直
@@ -816,16 +963,18 @@
             var m = modals[i];
             var t = m.querySelector('.ant-modal-title');
             if (!t || String(t.textContent).indexOf('音乐下载') < 0) continue;
-            if (!isVisible(m)) continue;
+            if (!isVisible(m)) {
+                resetCloseState(m);
+                continue;
+            }
 
             // 只在"这一批次已经自动点过音质"之后才关。
             // 站点拿这次点击去发起 getUrl，关太早「下载提示」就弹不出来；
-            // 但只要下载已经触发（doneHrefs 非空），就说明流程走通了，可以立即关。
+            // 但只要本批次已经触发了下载（dlSeq 递增），就可以立即关。
             var st = m.__flacGate;
             if (!st || !st.doneAt) continue;
 
-            var dlStarted = false;
-            try { dlStarted = Object.keys(doneHrefs).length > 0; } catch (e) {}
+            var dlStarted = dlSeq > (st.dlSeqBefore || 0);
             if (!dlStarted && Date.now() - st.doneAt < 1200) continue;
 
             tryClose(m);
@@ -845,21 +994,20 @@
             if (!link || !link.href) continue;
 
             // 不可见 = 这一扇要么还没开、要么已经关了。
-            // antd 会复用同一个 DOM 节点，所以在这里把上一轮的关闭状态清干净，
-            // 否则 __flacLevel 会一直停在 3、__flacSkipLogged 一直是 true，
-            // 下次打开时脚本既不重新走 X/遮罩，也不再打 skip 日志——
-            // 表现就是"下一次点音质没反应"。
+            // antd 会复用同一个 DOM 节点，所以在这里把上一轮的关闭状态清干净。
             if (!isVisible(m)) {
-                m.__flacLevel = 0;
-                m.__flacCloseAt = 0;
-                m.__flacSkipLogged = false;
+                resetCloseState(m);
                 continue;
             }
 
             // 同一地址已经下过：只关窗，不再下载。
+            // 若是刚刚已触发过下载、正在等待关闭的同一扇窗，静默关闭不误报 skip duplicated；
             // continue 而不是 return —— 残留的旧弹窗不能挡住后面新开的那一个。
-            // 日志只打一次，否则关不掉的弹窗会每 1.2 秒刷一行。
             if (doneHrefs[link.href]) {
+                if (m.__flacHandledHref === link.href) {
+                    tryClose(m);
+                    continue;
+                }
                 if (!m.__flacSkipLogged) {
                     m.__flacSkipLogged = true;
                     log('skip duplicated (已下载过，只关窗)');
@@ -881,7 +1029,9 @@
         var href2 = link2.href;
         var stamp = Date.now();
         doneHrefs[href2] = stamp;
+        dlSeq += 1;
         dlHits.push(stamp);
+        m2.__flacHandledHref = href2;
 
         var ext = pickExt(m2, href2);
         var name = buildName(pickTitle(m2), ext);
@@ -891,7 +1041,7 @@
         }
 
         if (name) {
-            downloadWithName(href2, name, function () { link2.click(); }, function () {
+            downloadWithName(href2, name, function () {
                 // 下载没成（取消 / 失败 / 超时）：撤掉去重与限流记录。
                 // 否则用户取消后再点同一首，会被 doneHrefs 当成"已下过"直接跳过。
                 delete doneHrefs[href2];
