@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         无损音乐下载 - 去除口令验证
 // @namespace    http://github.com/byhooi
-// @version      1.9.3
+// @version      1.9.4
 // @description  绕过 flac.music.hi.cn 的下载口令弹窗，自动选普通音质 mp3（优先 mp3，避开 AAC 与无损），跳过下载确认框并按歌曲名称重命名文件
 // @match        *://flac.music.hi.cn/*
 // @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_download
+// @connect      kuwo.cn
+// @connect      *.kuwo.cn
 // @downloadURL  https://raw.githubusercontent.com/byhooi/JS/master/flacmusic.js
 // @updateURL    https://raw.githubusercontent.com/byhooi/JS/master/flacmusic.js
 // ==/UserScript==
@@ -15,7 +17,7 @@
     'use strict';
 
     var TAG = '[flacmusic]';
-    var VER = '1.9.3';
+    var VER = '1.9.4';
     var EXPIRE = 365 * 24 * 60 * 60 * 1000;
 
     function log() {
