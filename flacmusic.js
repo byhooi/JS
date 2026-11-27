@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         无损音乐下载 - 去除口令验证
 // @namespace    http://github.com/byhooi
-// @version      1.9.5
+// @version      1.9.6
 // @description  绕过 flac.music.hi.cn 的下载口令弹窗，自动选普通音质 mp3（优先 mp3，避开 AAC 与无损），跳过下载确认框并按歌曲名称重命名文件
 // @match        *://flac.music.hi.cn/*
 // @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_download
+// @grant        GM_xmlhttpRequest
 // @connect      kuwo.cn
 // @connect      *.kuwo.cn
 // @downloadURL  https://raw.githubusercontent.com/byhooi/JS/master/flacmusic.js
@@ -17,7 +18,7 @@
     'use strict';
 
     var TAG = '[flacmusic]';
-    var VER = '1.9.5';
+    var VER = '1.9.6';
     var EXPIRE = 365 * 24 * 60 * 60 * 1000;
 
     function log() {
@@ -541,51 +542,67 @@
      *   - GM_download 超时 → 停手
      *   - blob 也失败 → 停手（不点原生 a，那条路的产物就是资源 ID）
      */
+    /* 下载通道（v1.9.6：换成 GM_xmlhttpRequest 主通道）
+     *
+     * 原来 GM_download 打头，但它失败时只给一个 `not_succeeded`，拿不到
+     * HTTP 状态码，排查全靠猜。实测直链本身没问题（curl 直取 200 / 2.87MB /
+     * audio/mpeg / 不需要 Referer），所以问题出在管理器那条下载通道上。
+     *
+     * 现在主用 GM_xmlhttpRequest 取字节、再用 a[download] 落地：
+     *   - 能带 headers，不受 CORS 限制（同样受 @connect 白名单约束）
+     *   - 失败能拿到真实 status，日志可读
+     *   - 一次请求完成，不存在"取消了又重来"的二次下载
+     * 回退顺序：GM_xmlhttpRequest → fetch+blob → GM_download → 放弃
+     */
     function downloadWithName(url, name, fallbackClick, onGiveUp) {
         var stopped = false;
 
-        // 下载没成（用户取消 / 失败 / 超时）时统一回调，让调用方撤掉去重记录。
-        // 不撤的话，用户取消后再点同一首，脚本会因为 doneHrefs 命中而直接跳过。
+        // 下载没成（取消 / 失败 / 超时）统一回调，让调用方撤掉去重记录。
+        // 不撤的话，用户取消后再点同一首会被 doneHrefs 当成"已下过"直接跳过。
         function giveUp(reason) {
+            if (stopped) return;
             stopped = true;
             log('下载未完成（' + reason + '），已撤销去重，可重新下载这首');
             try { if (typeof onGiveUp === 'function') onGiveUp(reason); } catch (e) {}
         }
 
-        function plain(reason) {
+        function saveBlob(blob, via) {
             if (stopped) return;
             stopped = true;
-            log('fallback: native anchor (filename stays url-based) —', reason);
-            try { fallbackClick(); } catch (e) { log('anchor click failed', e); }
+            var href = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = href;
+            a.download = name;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(function () {
+                try { URL.revokeObjectURL(href); a.remove(); } catch (e) {}
+            }, 60000);
+            log('saved via ' + via + ':', name);
         }
 
-        function viaBlob() {
-            if (stopped) return;
-            if (typeof fetch !== 'function') return plain('no fetch');
+        function toBlob(raw) {
+            if (raw instanceof Blob) return raw;
+            try { return new Blob([raw], { type: 'audio/mpeg' }); } catch (e) { return null; }
+        }
 
+        function viaFetch() {
+            if (stopped) return;
+            if (typeof fetch !== 'function') { giveUp('no fetch'); return; }
             fetch(url, { credentials: 'omit' }).then(function (r) {
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return r.blob();
             }).then(function (blob) {
-                if (stopped) return;
-                stopped = true;
-                var href = URL.createObjectURL(blob);
-                var a = document.createElement('a');
-                a.href = href;
-                a.download = name;
-                a.style.display = 'none';
-                document.body.appendChild(a);
-                a.click();
-                setTimeout(function () {
-                    try { URL.revokeObjectURL(href); a.remove(); } catch (e) {}
-                }, 60000);
-                log('saved via blob:', name);
+                saveBlob(blob, 'fetch/blob');
             }).catch(function (e) {
-                giveUp('blob ' + ((e && e.message) || e));
+                giveUp('fetch blob: ' + ((e && e.message) || e));
             });
         }
 
-        if (typeof GM_download === 'function') {
+        function viaGMDownload() {
+            if (stopped) return;
+            if (typeof GM_download !== 'function') { viaFetch(); return; }
             var settled = false;
             try {
                 GM_download({
@@ -603,31 +620,61 @@
                         settled = true;
                         var code = String((err && err.error) || '');
                         var detail = String((err && err.details) || '');
-                        log('GM_download error:', code || err, detail);
-
-                        // 只有"管理器根本不支持这个下载"才降级到 blob；
-                        // 用户取消、网络失败、not_succeeded 一律停手，
-                        // 否则就是"取消一次、又弹一次原始文件名"。
-                        var envProblem = /not_whitelisted|not_permitted|not_supported|not_enabled/i.test(code);
-                        if (!envProblem) {
-                            giveUp(code || detail || 'error');
-                            return;
-                        }
-                        viaBlob();
+                        log('GM_download error:', code, detail);
+                        giveUp(code || detail || 'GM_download error');
                     },
                     ontimeout: function () {
                         if (settled) return;
                         settled = true;
-                        giveUp('timeout');
+                        giveUp('GM_download timeout');
+                    }
+                });
+            } catch (e) {
+                log('GM_download throw', e);
+                viaFetch();
+            }
+        }
+
+        // 主通道
+        if (typeof GM_xmlhttpRequest === 'function') {
+            try {
+                GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: url,
+                    responseType: 'blob',
+                    timeout: 180000,
+                    onload: function (res) {
+                        if (stopped) return;
+                        if (res.status !== 200) {
+                            giveUp('HTTP ' + res.status + (res.statusText ? ' ' + res.statusText : ''));
+                            return;
+                        }
+                        var blob = toBlob(res.response);
+                        if (!blob) { giveUp('empty response'); return; }
+                        saveBlob(blob, 'GM_xmlhttpRequest');
+                    },
+                    onerror: function (res) {
+                        if (stopped) return;
+                        log('GM_xmlhttpRequest error:', (res && res.status) || '');
+                        viaGMDownload();
+                    },
+                    ontimeout: function () {
+                        if (stopped) return;
+                        log('GM_xmlhttpRequest timeout');
+                        viaGMDownload();
+                    },
+                    onabort: function () {
+                        if (stopped) return;
+                        giveUp('aborted');
                     }
                 });
                 return;
             } catch (e) {
-                log('GM_download throw', e);
+                log('GM_xmlhttpRequest throw', e);
             }
         }
 
-        viaBlob();
+        viaGMDownload();
     }
 
     /* ------------------------------------------------------------------
