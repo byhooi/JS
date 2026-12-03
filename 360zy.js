@@ -1,10 +1,9 @@
 // ==UserScript==
-// @name         360zy 复制助手
+// @name         360zy 下载助手
 // @namespace    http://github.com/byhooi
-// @version      1.6.0
-// @description  在360zy.com视频详情页面添加复制按钮与 m3u8 播放列表下载，提取剧集名称和播放链接，悬浮面板配置关键词排除/仅保留并自动保存
+// @version      1.7.1
+// @description  在360zy.com视频详情页面下载 m3u8 播放列表，提取剧集名称和播放链接，悬浮面板配置关键词排除/仅保留并自动保存
 // @match        https://360zy.com/voddetail/*.html
-// @grant        GM_setClipboard
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @downloadURL  https://raw.githubusercontent.com/byhooi/JS/master/360zy.js
@@ -74,10 +73,10 @@
         #zy360-filter-panel [hidden] { display: none !important; }
       </style>
       <div class="filter-header">
-        <strong>批量复制过滤</strong>
-        <button type="button" id="zy360-filter-toggle" aria-expanded="true" aria-controls="zy360-filter-body">收起</button>
+        <strong>下载过滤</strong>
+        <button type="button" id="zy360-filter-toggle" aria-expanded="false" aria-controls="zy360-filter-body">展开</button>
       </div>
-      <div id="zy360-filter-body">
+      <div id="zy360-filter-body" hidden>
         <label for="zy360-filter-keyword">标题关键词</label>
         <input type="text" id="zy360-filter-keyword" placeholder="留空则不过滤" autocomplete="off">
         <label for="zy360-filter-mode">过滤方式</label>
@@ -85,7 +84,7 @@
           <option value="exclude">排除包含关键词的条目</option>
           <option value="include">仅保留包含关键词的条目</option>
         </select>
-        <p class="filter-hint">按标题过滤批量复制，不修改页面列表。</p>
+        <p class="filter-hint">仅影响批量下载，不修改页面列表。</p>
         <button type="button" id="zy360-filter-clear">清空关键词</button>
         <p class="filter-hint" id="zy360-filter-status" role="status">更改立即生效并自动保存</p>
       </div>
@@ -191,95 +190,6 @@
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
-  // 优先 Clipboard API，依次回退 GM_setClipboard、execCommand
-  async function writeToClipboard(text) {
-    if (!text || !text.trim()) {
-      throw new Error("没有可复制的内容");
-    }
-
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return;
-      } catch (error) {
-        console.warn("navigator.clipboard 写入失败，尝试回退", error);
-      }
-    }
-
-    if (typeof GM_setClipboard === "function") {
-      try {
-        GM_setClipboard(text);
-        return;
-      } catch (error) {
-        console.warn("GM_setClipboard 失败，尝试其它方案", error);
-      }
-    }
-
-    return execCommandCopy(text);
-  }
-
-  function execCommandCopy(text) {
-    return new Promise((resolve, reject) => {
-      try {
-        const textarea = document.createElement("textarea");
-        textarea.value = text;
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        textarea.style.pointerEvents = "none";
-        document.body.appendChild(textarea);
-        textarea.focus();
-        textarea.select();
-        const ok = document.execCommand("copy");
-        document.body.removeChild(textarea);
-        if (ok) {
-          resolve();
-        } else {
-          reject(new Error("复制失败"));
-        }
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
-
-  function createCopyButton() {
-    const button = document.createElement("button");
-    button.textContent = "复制资源";
-    button.id = "copy-resources-btn";
-    button.dataset.label = "复制资源";
-    button.dataset.baseColor = "#4CAF50";
-    button.style.cssText = `
-            padding: 6px 12px;
-            background-color: #4CAF50;
-            color: white;
-            border: none;
-            border-radius: 4px;
-            cursor: pointer;
-            font-size: 12px;
-            transition: background-color 0.3s;
-            margin: 5px 0;
-        `;
-
-    button.addEventListener("mouseenter", function () {
-      if (!button.disabled) button.style.backgroundColor = "#45a049";
-    });
-
-    button.addEventListener("mouseleave", function () {
-      if (!button.disabled) button.style.backgroundColor = "#4CAF50";
-    });
-
-    button.addEventListener("click", () => copyResources(button));
-
-    // 插入到播放列表区域内，而非悬浮在页面上
-    const listcountElement = document.querySelector(".listcount.col");
-    if (listcountElement) {
-      listcountElement.appendChild(button);
-    } else {
-      document.body.appendChild(button);
-    }
-    return button;
-  }
-
   function extractPlayItems() {
     const listcountElement = document.querySelector(".listcount.col");
     if (!listcountElement) {
@@ -328,29 +238,10 @@
     button.style.backgroundColor = color;
     button.disabled = true;
     setTimeout(() => {
-      button.textContent = button.dataset.label || "复制资源";
-      button.style.backgroundColor = button.dataset.baseColor || "#4CAF50";
+      button.textContent = button.dataset.label || "下载M3U8";
+      button.style.backgroundColor = button.dataset.baseColor || "#2196F3";
       button.disabled = false;
     }, CONFIG.RESET_DELAY);
-  }
-
-  async function copyResources(button) {
-    const playItems = extractPlayItems();
-
-    if (playItems.length === 0) {
-      showTempState(button, "没有符合条件的资源", "#ff9800");
-      return;
-    }
-
-    try {
-      const lines = playItems.map((item) => `${item.title} ${item.url}`.trim());
-      await writeToClipboard(lines.join("\r\n"));
-      debug(`成功复制 ${playItems.length} 条资源信息`);
-      showTempState(button, "已复制", "#45a049");
-    } catch (error) {
-      console.error("复制失败:", error);
-      showTempState(button, error.message || "复制失败", "#dc3545");
-    }
   }
 
   function createDownloadButton() {
@@ -425,7 +316,6 @@
 
   function init() {
     setupFilterPanel();
-    createCopyButton();
     createDownloadButton();
     setTimeout(scrollToBottom, CONFIG.SCROLL_DELAY);
   }
