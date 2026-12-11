@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         虎牙/红牛资源下载
 // @namespace    http://github.com/byhooi
-// @version      1.6.0
-// @description  虎牙/红牛资源一键下载 m3u8 播放列表，悬浮面板配置关键词排除/仅保留并自动保存
+// @version      1.7.0
+// @description  虎牙/红牛资源一键保存 m3u8 播放列表，记住保存目录并覆盖同名文件，支持关键词排除/仅保留
 // @match        https://huyazy.com/index.php/vod/detail/id/*.html?ac=detail
 // @match        https://www.hongniuziyuan.com/index.php/vod/detail/id/*.html?ac=detail
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        unsafeWindow
 // @run-at       document-start
 // @downloadURL https://raw.githubusercontent.com/byhooi/JS/master/huyazy.js
 // @updateURL https://raw.githubusercontent.com/byhooi/JS/master/huyazy.js
@@ -19,8 +20,12 @@
     const CONFIG = {
         FILTER_KEYWORD: '',
         FILTER_MODE: 'exclude', // exclude：排除匹配项；include：仅保留匹配项（反向过滤）
-        STORAGE_KEY: 'huyazy-copy-filter'
+        STORAGE_KEY: 'huyazy-copy-filter',
+        DEFAULT_DIRECTORY_HINT: 'D:\\Videos', // 仅作提示；浏览器要求用户首次选择并授权
+        DIRECTORY_DB: 'huyazy-playlist-files',
+        DIRECTORY_STORE: 'settings'
     };
+    const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
     function loadFilterSettings() {
         let saved;
@@ -37,6 +42,141 @@
 
     function initScript() {
         const filterSettings = loadFilterSettings();
+        const supportsDirectorySave = PAGE.isSecureContext && typeof PAGE.showDirectoryPicker === 'function';
+        let directoryHandle = null;
+        let directoryReady = false;
+        let directoryRemembered = false;
+        let saveBusy = false;
+
+        // 目录句柄不能用 GM_setValue 的 JSON 存储，改用当前站点的 IndexedDB。
+        // 提前读取，不在点击后等待数据库，以免丢失选择目录/授权所需的用户手势。
+        if (supportsDirectorySave) {
+            accessDirectoryStore('readonly').then((handle) => {
+                if (handle?.kind === 'directory') {
+                    directoryHandle = handle;
+                    directoryRemembered = true;
+                }
+            }).catch((err) => {
+                console.warn('读取保存目录失败，可重新选择目录:', err);
+            }).finally(() => {
+                directoryReady = true;
+                updateSaveControls();
+            });
+        } else {
+            directoryReady = true;
+        }
+
+        async function accessDirectoryStore(mode, handle) {
+            const db = await new Promise((resolve, reject) => {
+                const request = PAGE.indexedDB.open(CONFIG.DIRECTORY_DB, 1);
+                request.onupgradeneeded = () => {
+                    request.result.createObjectStore(CONFIG.DIRECTORY_STORE);
+                };
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            return new Promise((resolve, reject) => {
+                try {
+                    const transaction = db.transaction(CONFIG.DIRECTORY_STORE, mode);
+                    const store = transaction.objectStore(CONFIG.DIRECTORY_STORE);
+                    const request = mode === 'readwrite'
+                        ? store.put(handle, 'saveDirectory')
+                        : store.get('saveDirectory');
+                    let result;
+                    request.onsuccess = () => { result = request.result; };
+                    transaction.oncomplete = () => {
+                        db.close();
+                        resolve(result);
+                    };
+                    transaction.onabort = () => {
+                        db.close();
+                        reject(transaction.error || new Error('保存目录数据库操作失败'));
+                    };
+                } catch (err) {
+                    db.close();
+                    reject(err);
+                }
+            });
+        }
+
+        function updateSaveControls() {
+            const disabled = !supportsDirectorySave || !directoryReady || saveBusy;
+            const downloadButton = document.getElementById('huyazy-download-m3u8');
+            const directoryButton = document.getElementById('huyazy-save-directory-button');
+            if (downloadButton) downloadButton.disabled = disabled;
+            if (directoryButton) directoryButton.disabled = disabled;
+
+            const label = document.getElementById('huyazy-save-directory');
+            if (!label) return;
+            if (!supportsDirectorySave) {
+                label.textContent = '当前浏览器不支持直接覆盖，请使用桌面版 Chrome / Edge。';
+            } else if (!directoryReady) {
+                label.textContent = '正在读取保存目录…';
+            } else if (directoryHandle) {
+                label.textContent = `保存目录：${directoryHandle.name}${directoryRemembered ? '' : '（仅本页，刷新需重选）'}`;
+            } else {
+                label.textContent = `尚未选择目录，首次请选择 ${CONFIG.DEFAULT_DIRECTORY_HINT} 并授权。`;
+            }
+        }
+
+        function setSaveStatus(message, isError = false) {
+            const status = document.getElementById('huyazy-save-status');
+            if (!status) return;
+            status.textContent = message;
+            status.style.color = isError ? '#c62828' : '#2e7d32';
+        }
+
+        async function chooseSaveDirectory() {
+            // 必须在真实点击调用链中直接打开目录选择器，不能先 await 数据库。
+            const handle = await PAGE.showDirectoryPicker({
+                id: 'huyazy-playlists',
+                mode: 'readwrite',
+                // videos 是系统视频目录提示，不能用绝对路径指定 D:\Videos。
+                startIn: directoryHandle || 'videos'
+            });
+            directoryHandle = handle;
+            directoryRemembered = false;
+            try {
+                await accessDirectoryStore('readwrite', handle);
+                directoryRemembered = true;
+            } catch (err) {
+                console.warn('无法记住保存目录，本页仍可保存:', err);
+            }
+            updateSaveControls();
+            return handle;
+        }
+
+        async function getSaveDirectory() {
+            if (!directoryHandle) return chooseSaveDirectory();
+            // 已授权时直接返回；权限失效时由浏览器弹出授权，不改走普通下载。
+            const permission = await directoryHandle.requestPermission({ mode: 'readwrite' });
+            if (permission !== 'granted') {
+                throw new DOMException('未获目录写入权限，请在下载设置中重新选择并授权。', 'NotAllowedError');
+            }
+            return directoryHandle;
+        }
+
+        async function changeSaveDirectory(button) {
+            if (saveBusy || !directoryReady || !supportsDirectorySave) return;
+            saveBusy = true;
+            button.textContent = '选择中…';
+            updateSaveControls();
+            try {
+                await chooseSaveDirectory();
+                setSaveStatus('目录已设置，同名文件将直接覆盖。');
+            } catch (err) {
+                if (err.name === 'AbortError') {
+                    setSaveStatus('已取消选择，保存目录未变。');
+                } else {
+                    console.error('选择保存目录失败:', err);
+                    setSaveStatus('选择目录失败，请重新选择并允许读写。', true);
+                }
+            } finally {
+                saveBusy = false;
+                button.textContent = '选择 / 更换保存目录';
+                updateSaveControls();
+            }
+        }
 
         function setupFilterPanel() {
             if (!document.getElementById('play_2') || document.getElementById('huyazy-filter-panel')) return;
@@ -70,10 +210,13 @@
                     #huyazy-filter-panel [hidden] { display: none !important; }
                 </style>
                 <div class="filter-header">
-                    <strong>下载过滤</strong>
+                    <strong>下载设置</strong>
                     <button type="button" id="huyazy-filter-toggle" aria-expanded="false" aria-controls="huyazy-filter-body">展开</button>
                 </div>
                 <div id="huyazy-filter-body" hidden>
+                    <p class="filter-hint" id="huyazy-save-directory">正在读取保存目录…</p>
+                    <button type="button" id="huyazy-save-directory-button">选择 / 更换保存目录</button>
+                    <p class="filter-hint" id="huyazy-save-status" role="status">首次请选择 ${CONFIG.DEFAULT_DIRECTORY_HINT}。同名文件直接覆盖，不再添加 (1)。目录按当前站点记住。</p>
                     <label for="huyazy-filter-keyword">标题关键词</label>
                     <input type="text" id="huyazy-filter-keyword" placeholder="留空则不过滤" autocomplete="off">
                     <label for="huyazy-filter-mode">过滤方式</label>
@@ -109,6 +252,8 @@
                 }
             }
 
+            const directoryButton = panel.querySelector('#huyazy-save-directory-button');
+            directoryButton.addEventListener('click', () => changeSaveDirectory(directoryButton));
             keywordInput.addEventListener('input', updateSettings);
             modeSelect.addEventListener('change', updateSettings);
             panel.querySelector('#huyazy-filter-clear').addEventListener('click', () => {
@@ -125,11 +270,14 @@
         }
 
         function flashButton(button, text, color) {
-            const originalText = button.value;
-            const originalColor = button.style.backgroundColor;
+            clearTimeout(button.__huyazyFlashTimer);
+            const originalText = button.dataset.defaultValue || button.value;
+            button.dataset.defaultValue = originalText;
+            const originalColor = button.dataset.defaultColor || button.style.backgroundColor;
+            button.dataset.defaultColor = originalColor;
             button.value = text;
             if (color) button.style.backgroundColor = color;
-            setTimeout(() => {
+            button.__huyazyFlashTimer = setTimeout(() => {
                 button.value = originalText;
                 button.style.backgroundColor = originalColor;
             }, 2000);
@@ -233,25 +381,58 @@
             return `${lines.join('\n')}\n`;
         }
 
-        function downloadPlaylist(button) {
+        async function downloadPlaylist(button) {
+            if (saveBusy || !directoryReady || !supportsDirectorySave) return;
             const entries = collectEntries();
             if (!entries.length) {
                 flashButton(button, '无符合条件的选中内容');
                 return;
             }
 
-            const blob = new Blob([buildPlaylistContent(entries)], { type: 'application/octet-stream' });
-            const url = URL.createObjectURL(blob);
-            const anchor = document.createElement('a');
-            anchor.href = url;
-            anchor.download = `${sanitizeFileName(getPlaylistTitle())}.m3u8`;
-            anchor.style.display = 'none';
-            document.body.appendChild(anchor);
-            anchor.click();
-            anchor.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 10000);
-
-            flashButton(button, `已下载 ${entries.length} 条`, '#45a049');
+            const fileName = `${sanitizeFileName(getPlaylistTitle())}.m3u8`;
+            const content = buildPlaylistContent(entries);
+            let writable;
+            let feedback;
+            let color = '#45a049';
+            saveBusy = true;
+            clearTimeout(button.__huyazyFlashTimer);
+            button.value = '正在保存…';
+            updateSaveControls();
+            try {
+                const directory = await getSaveDirectory();
+                const file = await directory.getFileHandle(fileName, { create: true });
+                // 固定文件名 + 丢弃旧内容：同名文件覆盖，短清单不会残留旧文件尾部。
+                // close 成功才算保存；写入失败则 abort，避免提交不完整内容。
+                writable = await file.createWritable({ keepExistingData: false });
+                await writable.write(content);
+                await writable.close();
+                writable = null;
+                feedback = `已保存 ${entries.length} 条`;
+                setSaveStatus(`已保存：${fileName}（同名直接覆盖）`);
+            } catch (err) {
+                if (writable) {
+                    try { await writable.abort(); } catch (_) { /* 流可能已关闭 */ }
+                }
+                if (err.name === 'AbortError') {
+                    feedback = '已取消保存';
+                    setSaveStatus('已取消，未改走普通下载。');
+                } else {
+                    console.error('保存 M3U8 失败:', err);
+                    feedback = '保存失败，请查看下载设置';
+                    color = '#c62828';
+                    const message = err.name === 'NotFoundError'
+                        ? '保存目录不可用，请重新选择目录。'
+                        : err.name === 'NotAllowedError' || err.name === 'SecurityError'
+                            ? '未获目录写入权限，请重新选择目录并允许读写。'
+                            : '保存失败，请检查目录权限或文件是否被占用后重试。';
+                    setSaveStatus(message, true);
+                }
+            } finally {
+                saveBusy = false;
+                button.value = '下载M3U8';
+                updateSaveControls();
+                flashButton(button, feedback, color);
+            }
         }
 
         function scrollToBottom() {
@@ -271,6 +452,7 @@
 
         setupFilterPanel();
         setupDownloadButton();
+        updateSaveControls();
 
         // 延迟滚动以确保所有内容都已加载
         setTimeout(scrollToBottom, 1000);
